@@ -353,7 +353,8 @@ struct IsoFormat : CodedAudio {
         std::vector<Packet> samples;
         std::vector<Edit> edits;
         std::int64_t phase{};
-        bool fragmented{}, may_pack_aus{}, shortened{};
+        Codec codec{};
+        bool fragmented{}, shortened{};
     };
     struct File : Result {
         std::uint32_t movie_timescale{}, track_count{};
@@ -413,7 +414,7 @@ struct IsoFormat : CodedAudio {
         if (track.timescale > INT32_MAX) fail(Issue::unsupported, entry.offset, "MP4 media timescale out of range");
         const auto boxes = sound_entry(entry, info, out);
         track.entries.front() = describe(entry, boxes, out);
-        track.may_pack_aus = out.codec == Codec::truehd || out.codec == Codec::dts;
+        track.codec = out.codec;
         out.initial_padding = static_cast<std::uint64_t>(time::rescale(priming, out.sample_rate, out.timescale,
                                                                        time::Round::nearest));
         out.status = Status::ok;
@@ -422,7 +423,10 @@ struct IsoFormat : CodedAudio {
 
     void validate(Track& track, const Sample& sample) {
         const auto& config = track.entries.front();
-        if (sample.size < config.minimum || !sample.duration) invalid(sample.offset, "empty or short MP4 audio sample");
+        // Plain mlpa samples may end after the first byte of an AU.
+        // The timed reader checks the length of the reassembled unit.
+        const auto minimum = !track.fragmented && track.codec == Codec::truehd ? 1u : config.minimum;
+        if (sample.size < minimum || !sample.duration) invalid(sample.offset, "empty or short MP4 audio sample");
         if (sample.size > Limits::max_box_bytes)
             fail(Issue::unsupported, sample.offset, "MP4 audio sample exceeds packet limit");
         media_extent(media, sample, "audio");
@@ -431,9 +435,10 @@ struct IsoFormat : CodedAudio {
             if (sample.offset < previous.offset + previous.size)
                 invalid(sample.offset, "overlapping or out-of-order MP4 audio samples");
         }
-        // Plain mlpa and legacy DTS packets may hold several complete
-        // AUs. The timed reader checks their endpoints against coded frames.
-        if (config.frames && (track.fragmented || !track.may_pack_aus)) {
+        // Plain mlpa and legacy DTS packets may hold several AU starts.
+        // The timed reader checks their endpoints against coded frames.
+        const bool packed = !track.fragmented && (track.codec == Codec::truehd || track.codec == Codec::dts);
+        if (config.frames && !packed) {
             const std::int64_t rate = config.rate;
             const auto exact = std::int64_t(config.frames) * track.timescale;
             const auto step = std::int64_t(sample.duration) * rate - exact;

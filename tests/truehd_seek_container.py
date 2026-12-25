@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from cli_tests import ebml, matroska_tracks, mkv_audio
-from truehd_containers import access_units, audible, edit_list, matroska, mp4, segmented_track
+from truehd_containers import access_units, audible, clock, cut, edit_list, matroska, mp4, segmented_track
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_fragmented import fragment, initialization, retimed
@@ -43,6 +43,22 @@ class ContainerSeekTests(SeekCase):
         # three AUs in one packet and ends with seven codec padding samples.
         lead = matroska((0, u[:6], -1_000_000, 'ebml', 5), (5, b''.join(u[6:]), 0), delay=2_000_000)
         self.check(lead, [(96, 353)], [(140, 10), (240, 17), (0, 57), (144, 1), (140, 10)])
+
+    def test_split_access_units(self):
+        # Packets end inside AUs 1, 3, 5 and in the restart AU 8. The byte
+        # map spans packets, and each checkpoint stays on an AU boundary.
+        raw = b''.join(self.units)
+        o = [sum(map(len, self.units[:i])) for i in range(len(self.units))]
+        pieces, frames = cut(raw, o[1] + 1, o[3] + 400, o[5] + 9, o[8] + 6)
+        ms = clock(frames)
+        ranges = [(208, 1), (41, 40), (0, 56), (315, 38), (41, 40)]
+        lace = matroska((0, pieces[:3], 0, 'xiph', None), *[(t, piece, 0) for t, piece in zip(ms[3:], pieces[3:])])
+        self.check(lace, [(0, 353)], ranges)
+        edits = (40, 60), (200, 50), (40, 60)
+        # Every MP4 sample holds an AU start, so each has a positive duration.
+        pieces, frames = cut(raw, o[1] + 1, o[3] + 400, o[5] + 9, o[7] + 6)
+        movie = mp4((pieces, 48000, None, 170, frames), elst=edit_list(*edits))
+        self.check(movie, [(40, 100), (200, 250), (40, 100)], [(169, 1), (50, 70), (0, 170), (105, 20)])
 
     def test_matroska_segments(self):
         data, second = segmented_track(self.units)

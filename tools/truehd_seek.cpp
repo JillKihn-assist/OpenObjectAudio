@@ -119,9 +119,10 @@ class Track {
         packets_.emplace(input_);
         const auto starts = demux.replay_starts();
         for (;;) {
-            const auto packet = demux.next();
+            const auto packet = demux.next([this](std::uint64_t offset, std::size_t size) {
+                packets_->add(offset, size);
+            });
             if (packet.empty()) break;
-            packets_->add(demux.packet_file_offset(), packet.size());
             auto coded = index_.decoded_frames();
             index_.append(packet, [this](const ooa_truehd_block& block) {
                 delay_ = block.delay_samples;

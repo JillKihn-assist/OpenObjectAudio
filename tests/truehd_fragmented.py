@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from cli_tests import box, full, words
-from truehd_containers import access_units, audible, edit_list, mp4
+from truehd_containers import access_units, audible, cut, edit_list, mp4
 from truehd_eight import pcm, surround
 from truehd_pcm import AU_FRAMES, FFMPEG, encode
 from truehd_render import FRAME_BYTES_51, timeline
@@ -356,6 +356,7 @@ class FragmentedTruehd(unittest.TestCase):
         bad_offset[1] = (120, bad_offset[1][1] + 1)
         # A sample table can expose a clean set of AUs while leaving
         # extra bytes at the end of the final mdat.
+        starts = [sum(map(len, self.units[:i])) - 10 for i in range(1, len(self.units))]
         extra = bytearray(last + b'\0')
         size_at = extra.index(b'mdat') - 4
         struct.pack_into('>I', extra, size_at, len(extra) - size_at)
@@ -368,6 +369,8 @@ class FragmentedTruehd(unittest.TestCase):
             'short footer': self.body + self.end[:-1],
             'short AU in complete mdat': self.init + first + middle +
                 fragment(3, (1, 240, self.units[6:8] + [self.units[-1][:-2]])),
+            # Each sample holds one AU start. The last ten bytes of its AU are in the next sample.
+            'AU split across samples': self.init + fragment(1, (1, 0, cut(self.raw, *starts)[0])),
             'unindexed payload': self.init + first + middle + extra + self.end,
             'sequence': self.init + first + wrong_sequence + last + self.end,
             'decode time': self.init + first + wrong_clock + last + self.end,

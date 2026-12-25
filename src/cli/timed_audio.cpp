@@ -35,7 +35,15 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
     std::int64_t media_ticks{};
     std::size_t next_packet{}, cursor{};
     std::vector<std::uint8_t> buffer;
-    std::array<std::int64_t, 256> lace_frames{}; // Matroska stores count - 1 in one byte.
+    struct Lace { std::int64_t frames; std::size_t pending; };
+    std::array<Lace, 256> laces{}; // Matroska stores count - 1 in one byte.
+    timing::TruehdFramer framer;
+    // Reassembly storage ends with the bytes of the next incomplete AU.
+    std::vector<std::uint8_t> units;
+    std::size_t carried{};
+    // Forward cursor in the track's packet index for inspect.
+    std::size_t source_packet{};
+    std::uint64_t source_begin{};
 
     State(const std::filesystem::path& path, std::optional<unsigned> stream, std::optional<unsigned> selection,
           const ResolveClock& resolve = {}, CountPacket count = {})
@@ -114,8 +122,12 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         // The native index validates fragment extents and continuity.
         // Check actual AU counts and fractional endpoints on the PCM grid.
         const auto pcm = audio_clock.pcm;
+        // A positive duration can fit between the floor and ceiling of
+        // the same PCM endpoint. Count actual AU starts before rounding.
+        if (!frames && !count_dts)
+            throw ReadError(Status::invalid_data, "MP4 sample without a TrueHD AU start", packet.offset);
         if (track.fragmented) {
-            if (frames != audio_clock.frames_per_au)
+            if (frames != audio_clock.frames_per_au || framer.pending_bytes())
                 throw ReadError(Status::invalid_data, "expected one full " + audio_clock.codec +
                                 " AU per fragmented MP4 sample", packet.offset);
             // The index checks individual durations and cumulative phase
@@ -134,8 +146,8 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         if (!track.fragmented) set_media_duration(media_ticks, clock, end);
     }
 
-    // Count each lace separately so no partial AU straddles its boundary.
-    // The whole Block contributes one timestamp and one PCM crop.
+    // Count each lace in order. A TrueHD AU belongs to the lace that holds its
+    // first byte. The whole Block contributes one timestamp and one PCM crop.
     bool read_block(const ooa::container::Packet& first) {
         const auto packets = std::span(track.packets).subspan(next_packet, first.lace_count);
         const auto pos = static_cast<std::int64_t>(mkv ? first.block_offset : first.offset);
@@ -148,14 +160,19 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
                 throw ReadError(Status::unsupported, audio_clock.codec + " Block exceeds 64 MiB", first.block_offset);
             if (next_packet || packet.lace_index || !count_dts)
                 reader.packet(track, packet, buffer, packet.lace_index != 0);
-            const auto payload = std::span(buffer).subspan(begin);
-            if (mkv && !packet.lace_index && !check_block_clock(payload, pos, mkv->pts(*first.pts), clock))
-                return false;
-            const auto rate = audio_clock.pcm.den;
-            const AuClock au{static_cast<unsigned>(rate), audio_clock.frames_per_au};
+        }
+        // The first restart AU of a programme can span laces in this Block.
+        if (mkv && !check_block_clock(buffer, pos, mkv->pts(*first.pts), clock, !framer.pending_bytes()))
+            return false;
+        const auto rate = audio_clock.pcm.den;
+        const AuClock au{static_cast<unsigned>(rate), audio_clock.frames_per_au};
+        auto rest = std::span(buffer);
+        for (const auto& packet : packets) {
+            const auto payload = rest.first(track.packet_prefix.size() + packet.size);
+            rest = rest.subspan(payload.size());
             const auto count = count_dts ? count_dts(payload, pos, au, track.fragmented)
-                                         : timing::truehd_samples(payload, rate, packet.offset);
-            lace_frames[packet.lace_index] = count;
+                                         : framer.count(payload, rate, packet.offset);
+            laces[packet.lace_index] = {count, framer.pending_bytes()};
             frames += count;
         }
         if (position > INT64_MAX - frames) throw ReadError(Status::unsupported, audio_clock.codec + " sample clock overflow", first.offset);
@@ -164,7 +181,9 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         if (segment) segment->next_clock = static_cast<std::uint16_t>(segment->next_clock + frames);
         if (!segment || !segment->skip) {
             const auto trim = ooa::time::samples_from_ns(first.discard_padding_ns, audio_clock.pcm.den);
-            if (trim < -frames || trim > frames)
+            // A continuation-only Block owns no audio, even for padding
+            // that would otherwise round to zero on the PCM grid.
+            if ((!frames && first.discard_padding_ns) || trim < -frames || trim > frames)
                 throw ReadError(Status::invalid_data, "Matroska DiscardPadding exceeds Block sample count", first.block_offset);
             const auto begin = trim < 0 ? position - trim : position;
             const auto last = trim > 0 ? end - trim : std::min(end, audible_end);
@@ -178,21 +197,32 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             const auto& packet = track.packets[next_packet];
             if (!packet.lace_index && !read_block(packet)) break;
             ++next_packet;
-            packet_frames = lace_frames[packet.lace_index];
+            packet_frames = laces[packet.lace_index].frames;
             position += packet_frames;
-            if (segment && segment->skip) continue;
+            if (segment && segment->skip) {
+                source_packet = next_packet;
+                continue;
+            }
             const auto bytes = track.packet_prefix.size() + packet.size;
             const auto payload = std::span(buffer).subspan(cursor, bytes);
             cursor += bytes;
             return payload;
         }
         ended = true;
+        framer.finish();
         if (position < timeline.minimum_frames) throw ReadError(Status::invalid_data, "MP4 edit extends past the audio track");
         if (segment && !segment->pts) throw std::runtime_error("TrueHD segment not found");
         return {};
     }
 
     const ooa::container::Packet& current() const { return track.packets[next_packet - 1]; }
+    std::int64_t packet_position(std::size_t i) const {
+        const auto& p = track.packets[i];
+        return static_cast<std::int64_t>(mkv ? p.block_offset : p.offset);
+    }
+    std::optional<std::int64_t> packet_pts(std::size_t i) const {
+        return mkv ? mkv->lace_time(track, i).pts : track.packets[i].pts;
+    }
 };
 
 TruehdContainer::TruehdContainer(const std::filesystem::path& path, std::optional<unsigned> stream,
@@ -203,6 +233,48 @@ TruehdContainer::~TruehdContainer() = default;
 
 std::optional<std::int64_t> TruehdContainer::segment_pts() const {
     return state_->segment ? state_->segment->pts : std::nullopt;
+}
+
+std::span<const std::uint8_t> TruehdContainer::next(const PacketSink& sink) {
+    auto& s = *state_;
+    s.units.erase(s.units.begin(), s.units.end() - static_cast<std::ptrdiff_t>(s.carried));
+    for (;;) {
+        const auto packet = TimedAudioInput::next();
+        if (packet.empty()) return {};
+        if (sink) sink(packet_file_offset(), packet.size());
+
+        // Framing already established the exact tail at each lace. An
+        // aligned packet goes directly to the worker without a second scan.
+        s.carried = s.laces[s.current().lace_index].pending;
+        if (s.units.empty()) {
+            if (!s.carried) return packet;
+            const auto tail = packet.last(s.carried);
+            s.units.assign(tail.begin(), tail.end());
+            if (packet.size() > s.carried) return packet.first(packet.size() - s.carried);
+        } else {
+            s.units.insert(s.units.end(), packet.begin(), packet.end());
+            if (s.units.size() > s.carried) return std::span(s.units).first(s.units.size() - s.carried);
+        }
+    }
+}
+
+std::int64_t TruehdContainer::delivered_position() const {
+    return media_position() - (state_->carried ? state_->audio_clock.frames_per_au : 0);
+}
+
+std::optional<TruehdContainer::AuSource> TruehdContainer::source(std::uint64_t elementary) {
+    auto& s = *state_;
+    // Packets occupy half-open ranges in the reassembled byte stream.
+    // Walk the existing index, including packets containing only a continuation.
+    while (s.source_packet < s.next_packet) {
+        const auto i = s.source_packet;
+        const auto end = s.source_begin + s.track.packet_prefix.size() + s.track.packets[i].size;
+        if (elementary < end)
+            return AuSource{i, elementary - s.source_begin, s.packet_position(i), s.packet_pts(i)};
+        s.source_begin = end;
+        ++s.source_packet;
+    }
+    return {};
 }
 
 std::uint64_t TruehdContainer::leading_silence() const { return state_->timeline.windows.front().silence_before; }
@@ -246,13 +318,11 @@ bool TimedAudioInput::matroska() const { return state_->mkv.has_value(); }
 std::pair<int, int> TimedAudioInput::time_base() const { return {state_->clock.num, state_->clock.den}; }
 
 std::int64_t TimedAudioInput::packet_position() const {
-    const auto& packet = state_->current();
-    return static_cast<std::int64_t>(matroska() ? packet.block_offset : packet.offset);
+    return state_->packet_position(state_->next_packet - 1);
 }
 
 std::optional<std::int64_t> TimedAudioInput::packet_pts() const {
-    if (state_->mkv) return state_->mkv->lace_time(state_->track, state_->next_packet - 1).pts;
-    return state_->current().pts;
+    return state_->packet_pts(state_->next_packet - 1);
 }
 
 std::uint64_t TimedAudioInput::packet_file_offset() const {

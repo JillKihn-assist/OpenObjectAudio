@@ -65,6 +65,11 @@ public:
 
     const TruehdContainer& container() const { return container_.value(); }
 
+    std::optional<TruehdContainer::AuSource> source(std::uint64_t elementary) {
+        if (!container_) return {};
+        return container_->source(elementary);
+    }
+
     // Nominal empty-edit prefix before codec padding or user-range cuts.
     std::uint64_t leading_silence() const { return leading_; }
 
@@ -192,7 +197,9 @@ private:
                 }
                 if (replaying_) restore(0u);
                 replaying_ = false;
-                demux.replay(frontier, frontier, delay_);
+                // The resumed worker has not yet received an AU whose first
+                // bytes are held for the next packet.
+                demux.replay(demux.delivered_position(), frontier, delay_);
             }
         }
         if (replaying_) {
@@ -216,16 +223,17 @@ private:
             replaying_ = false;
         }
         if (!ended_) {
-            const auto packet = demux.next();
+            // Deliveries hold whole AUs, so each saved worker resumes at an
+            // AU boundary even when a container packet splits one.
+            const auto first = demux.delivered_position();
+            const auto packet = demux.next([this](std::uint64_t offset, std::size_t size) { bytes_->add(offset, size); });
             if (!packet.empty()) {
-                const auto end = demux.media_position();
-                const auto first = end - demux.packet_samples();
+                const auto end = demux.delivered_position();
                 if (next_target_ < targets_.size() && targets_[next_target_] < end) {
                     points_.push_back({first, logical_});
                     save(static_cast<unsigned>(points_.size()));
                     while (next_target_ < targets_.size() && targets_[next_target_] < end) ++next_target_;
                 }
-                bytes_->add(demux.packet_file_offset(), packet.size());
                 logical_ += packet.size();
                 return packet;
             }

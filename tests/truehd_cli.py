@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from cli_tests import matroska_tracks, mkv_audio, wav_payload, wave_with_fact
-from truehd_containers import access_units, audible, matroska, mp4, segmented_track, edit_list
+from truehd_containers import access_units, audible, clock, cut, matroska, mp4, segmented_track, edit_list
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth
@@ -193,6 +193,9 @@ class TruehdCliTests(RenderCase):
         self.assertEqual((rows[0]['segment'], rows[0]['segment_pts'], rows[0]['time_base']),
                          (1, 171, [1, 1000]))
         self.assertEqual((rows[2]['output_sample'], rows[2]['source_byte_offset']), (0, 0))
+        # Elementary offsets restart per programme. Packet numbers belong to the track.
+        self.assertEqual([r['packet'] for r in rows if r['type'] == 'frame'],
+                         [9] * 4 + list(range(10, 16)) + [16] * 4)
         pcm = self.render(second)
         rows = self.invoke('render', mkv, '--target', '5.1', '--segment', '1', '--overwrite')
         self.check_wave(rows, 6, pcm[48*stride:304*stride] + pcm[400*stride:])
@@ -384,6 +387,49 @@ class TruehdCliTests(RenderCase):
             self.assertEqual(row['oamd_bytes'], {0: 11, 2: 10}.get(i, 0))
             self.assertEqual(row['sample_offset'], 7 if i in (0, 2) else None)
             offset += len(unit)
+
+    def test_inspect_split_packets(self):
+        # Include both an aligned boundary at AU 3 and a split length field
+        # at AU 1. The Matroska file also cuts inside AU 1 with a Block that
+        # holds no AU start, and inside the major sync of AU 8. Each frame row
+        # names the demuxed packet with its AU's first byte and its clock.
+        starts = [sum(map(len, self.units[:i])) for i in range(len(self.units))]
+        splits = {'split.mkv': (starts[1] + 1, starts[1] + 300, starts[3], starts[4] + 20, starts[8] + 5),
+                  'split.mp4': (starts[1] + 1, starts[3], starts[4] + 20, starts[7] + 400)}
+        for name, offsets in splits.items():
+            pieces, frames = cut(self.raw, *offsets)
+            edges = [0, *offsets]
+            owner = [max(k for k, edge in enumerate(edges) if edge <= start) for start in starts]
+            mp4_file = name.endswith('.mp4')
+            if mp4_file:
+                # Sample times on the 48 kHz media clock.
+                times = [sum(frames[:k]) for k in range(len(frames))]
+                source = self.source(name, mp4((pieces, 48000, None, 360, frames)))
+            else:
+                # Block times relative to the cluster at 125 ms.
+                ms = clock(frames)
+                times = [125 + t for t in ms]
+                source = self.source(name, matroska(*[(t, piece, 0) for t, piece in zip(ms, pieces)]))
+            with self.subTest(source=name):
+                report = self.invoke('inspect', source)
+                self.assertEqual(report[0]['time_base'], [1, 48000 if mp4_file else 1000])
+                rows = [r for r in report if r['type'] == 'frame']
+                self.assertEqual([r['source_byte_offset'] for r in rows], starts)
+                self.assertEqual([(r['packet'], r['packet_offset'], r['packet_pts']) for r in rows],
+                                 [(k, start - edges[k], times[k]) for k, start in zip(owner, starts)])
+                positions = {r['packet']: r['packet_position'] for r in rows}
+                self.assertEqual(sorted(positions.values()), [positions[k] for k in sorted(positions)])
+                if mp4_file:
+                    self.assertEqual([positions[k] - positions[0] for k in sorted(positions)],
+                                     [edges[k] for k in sorted(positions)])
+                else:
+                    # Without a declared duration, only the first lace has a
+                    # timestamp. All laces point to the same Block.
+                    laced = self.source('laces.mkv', matroska((0, pieces, 0, 'xiph', None)))
+                    rows = [r for r in self.invoke('inspect', laced) if r['type'] == 'frame']
+                    self.assertEqual([(r['packet'], r['packet_pts']) for r in rows],
+                                     [(k, 125 if k == 0 else None) for k in owner])
+                    self.assertEqual(len({r['packet_position'] for r in rows}), 1)
 
     def test_decode_selected_track(self):
         audio = mkv_audio(b'A_TRUEHD', channels=8)

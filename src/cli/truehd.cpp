@@ -138,12 +138,13 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     json::object origin{{"type", "input"}, {"codec", "truehd"}, {"sample_rate", map.sample_rate},
                         {"stream", input.stream_index().value_or(0)}, {"byte_coordinates", "elementary"},
                         {"presentation", config.presentation}, {"assume_au_offset", bool(config.assume_au_offset)}};
-    if (request.segment) {
-        const auto& container = input.container();
-        const auto [num, den] = container.time_base();
-        origin["segment"] = *request.segment;
-        origin["segment_pts"] = container.segment_pts().value();
+    if (request.segment || (inspect && input.stream_index())) {
+        const auto [num, den] = input.container().time_base();
         origin["time_base"] = json::array{num, den};
+    }
+    if (request.segment) {
+        origin["segment"] = *request.segment;
+        origin["segment_pts"] = input.container().segment_pts().value();
     }
     if (config.layout) {
         auto q = sized<ooa_capability_query>();
@@ -220,12 +221,22 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         }
         if (!block.filter_tail) {
             ++units;
-            if (inspect)
-                emit(*report, {{"type","frame"},{"source_byte_offset",block.source_byte_offset},
-                               {"output_sample",block.output_sample},{"frames",block.frames},
-                               {"channels",block.channels},{"presentation",block.presentation},
-                               {"substream_mask",block.substream_mask},{"oamd_bytes",block.oamd_bytes},
-                               {"sample_offset",block.offset_known ? json::value(block.sample_offset) : nullptr}});
+            if (inspect) {
+                json::object row{{"type","frame"},{"source_byte_offset",block.source_byte_offset},
+                                 {"output_sample",block.output_sample},{"frames",block.frames},
+                                 {"channels",block.channels},{"presentation",block.presentation},
+                                 {"substream_mask",block.substream_mask},{"oamd_bytes",block.oamd_bytes},
+                                 {"sample_offset",block.offset_known ? json::value(block.sample_offset) : nullptr}};
+                // A container packet can end inside an AU. Name the one
+                // that holds its first byte, and that packet's timestamp.
+                if (const auto first = input.source(block.source_byte_offset)) {
+                    row["packet"] = first->packet;
+                    row["packet_position"] = first->position;
+                    row["packet_offset"] = first->offset;
+                    row["packet_pts"] = first->pts ? json::value(*first->pts) : json::value(nullptr);
+                }
+                emit(*report, std::move(row));
+            }
         }
         // The filter tail supplies the last delayed media samples. Its
         // remaining decay is outside the selected track.
