@@ -244,7 +244,9 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 99
+#if OOA_ABI_MINOR >= 102
+    const uint32_t last_feature = OOA_CAP_AC4_DIRECT_LFE;
+#elif OOA_ABI_MINOR >= 99
     const uint32_t last_feature = OOA_CAP_DTS_UHD_SYNC;
 #elif OOA_ABI_MINOR >= 91
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION;

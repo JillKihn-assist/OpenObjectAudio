@@ -130,6 +130,7 @@ AC4_ASF_EXTENSIONS = {
     "ac4_embedded": 89,
     "ac4_oamd_width": 90,
     "ac4_oamd_anchors": 91,
+    "ac4_direct_lfe": 102,
 }
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,

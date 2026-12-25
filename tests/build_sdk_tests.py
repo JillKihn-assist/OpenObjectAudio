@@ -529,7 +529,7 @@ with zipfile.ZipFile(source) as data:
                                                           "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones",
                                                           "ac4_oamd_divergence", "ac4_hfr", "ac4_presentation", "ac4_playback",
                                                           "ac4_grouped_channels", "ac4_embedded", "ac4_oamd_width",
-                                                          "ac4_oamd_anchors"])
+                                                          "ac4_oamd_anchors", "ac4_direct_lfe"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -1932,7 +1932,11 @@ class PackageTests(unittest.TestCase):
         abi91 = {"major": 1, "minor": 91}
         anchors = [*width, "ac4_oamd_anchors"]
         sdk_package.check_ac4_asf({**metadata, "features": anchors, "abi": abi91}, {})
+        abi102 = {"major": 1, "minor": 102}
+        lfe = [*anchors, "ac4_direct_lfe"]
+        sdk_package.check_ac4_asf({**metadata, "features": lfe, "abi": abi102}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
+                        {"abi": abi91, "features": lfe}, {"abi": abi102, "features": anchors},
                         {"abi": abi90, "features": anchors}, {"abi": abi91, "features": width},
                         {"abi": abi89, "features": width}, {"abi": abi90, "features": embedded},
                         {"abi": abi88, "features": embedded}, {"abi": abi89, "features": grouped},
@@ -2334,6 +2338,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_embedded"])
         self.assertFalse(local["features"]["ac4_oamd_width"])
         self.assertFalse(local["features"]["ac4_oamd_anchors"])
+        self.assertFalse(local["features"]["ac4_direct_lfe"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_spatial_prediction"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_huffman"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_codebook"])

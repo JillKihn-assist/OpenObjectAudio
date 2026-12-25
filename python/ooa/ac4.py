@@ -24,6 +24,7 @@ _AC4_PRESENTATION_ID = 131072
 _AC4_GROUPED_CHANNELS = 262144
 _AC4_BIND_WIDTH = 524288
 _AC4_BIND_ANCHORS = 1048576
+_AC4_DIRECT_LFE = 2097152
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -241,19 +242,22 @@ class Config(C.Structure):
     def make(cls, library, *, input_mode: str = "byte_stream", epoch: int = 0,
              multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
              direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
-             qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
+             qin_order: bool = False, direct_qmf: bool = False, direct_lfe: bool = False, bind_zones: bool = False,
              bind_divergence: bool = False, bind_width: bool = False, bind_anchors: bool = False, hfr: bool = False,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("grouped_channels", grouped_channels), ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
-                            ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones),
+                            ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("direct_lfe", direct_lfe),
+                            ("bind_zones", bind_zones),
                             ("bind_divergence", bind_divergence), ("bind_width", bind_width),
                             ("bind_anchors", bind_anchors), ("hfr", hfr)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
         if direct_qmf and not direct_objects:
             raise ValueError("direct_qmf requires direct_objects")
+        if direct_lfe and not direct_objects:
+            raise ValueError("direct_lfe requires direct_objects")
         if qin_order and ajoc != "adaptive_core":
             raise ValueError("qin_order requires ajoc='adaptive_core'")
         feature = "ac4_asf"
@@ -324,6 +328,9 @@ class Config(C.Structure):
                 config.required_flags |= _AC4_BIND_DIVERGENCE
             library.require("ac4_oamd_zones")
             config.required_flags |= _AC4_BIND_ZONES
+        if direct_lfe:
+            library.require("ac4_direct_lfe")
+            config.required_flags |= _AC4_DIRECT_LFE
         library.require(feature)
         return config, bound
 
@@ -343,6 +350,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     signals in matrix input order (ABI 1.73).
     With direct_objects=True, add direct_qmf=True for the same QMF clock
     as A-JOC, with or without separate OAMD (ABI 1.75).
+    Add direct_lfe=True (ABI 1.102) to accept an LFE coded in the first
+    direct substream. Such blocks report lfe_first with the LFE as signal 0.
+    Without it these streams are refused as unsupported.
     With ac4_oamd_precision (ABI 1.79), fine positions are applied
     automatically to bound OAMD coordinates, in the same room units.
     With bound objects, set bind_zones=True (ABI 1.80) to receive
