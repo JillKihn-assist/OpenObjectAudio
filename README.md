@@ -85,7 +85,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | --- | --- |
 | [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 独立节目选择、声道 PCM、JOC 信号重构及 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) |
 | [TrueHD](docs/formats/truehd.md) | 兼容呈现最高 192 kHz。第四呈现的对象重构与渲染限 48 kHz，处于实验阶段 |
-| [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)。Full 和 Read 默认启用原生解码器 |
+| [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)。CLI 支持[附加独立节目](docs/formats/dts.md#附加独立节目)和 DTS-HD [分支播放](docs/formats/dts.md#分支播放)。Full 和 Read 默认启用原生解码器 |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码。多对立体声的声道归属仍需核对 |
 | [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道、[多子流直接对象](docs/formats/ac4.md#多子流直接对象)及[独立 LFE](docs/formats/ac4.md#直接对象的独立-lfe)。CLI 可[混合主节目与解说](docs/formats/ac4.md#主节目与解说混合)。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md) |

@@ -829,6 +829,11 @@ if(BUILD_TESTING AND ooa_dts_hra_enabled)
         add_test(NAME ooa.dts_hd_markers COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/dts_hd_markers.py" $<TARGET_FILE:ooa_streams>
             $<TARGET_FILE:ooa_dts_host_fixture> --cli $<TARGET_FILE:ooa_cli>)
+        if(TARGET ooa_renderer)
+            add_test(NAME ooa.dts_hd_branch COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_hd_branch.py" $<TARGET_FILE:ooa_streams>
+                $<TARGET_FILE:ooa_dts_host_fixture> --cli $<TARGET_FILE:ooa_cli>)
+        endif()
     endif()
     add_test(NAME ooa.dts_exss_presentations COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_presentations.py" ${ooa_exss_args})

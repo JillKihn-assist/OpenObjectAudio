@@ -39,8 +39,8 @@ struct HdFile {
 
 // ATSC A/103:2014 Annex E. Only DTSHDHDR has a fixed position. Skip audio
 // and unrelated chunks when gathering timing for the shared AU sequence.
-// Only marker queries retain the branch index. Decode and pack also check
-// the table but carry just the directory through subsequent AU probes.
+// Marker queries and branch playback retain the optional index separately.
+// Subsequent AU probes only need the directory.
 inline std::optional<HdFile> read_hd_file(std::ifstream& file, std::vector<HdBranchPoint>* points = nullptr) {
     const auto error = [](std::uint64_t offset, const char* reason) {
         return std::runtime_error("byte " + std::to_string(offset) + ": " + reason);

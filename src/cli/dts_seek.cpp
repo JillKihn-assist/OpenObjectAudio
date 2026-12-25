@@ -63,6 +63,38 @@ ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const
     return std::move(*index);
 }
 
+std::string branch_line(uint64_t line) { return "--branch-path line " + std::to_string(line); }
+
+// Resolve original table entries on the selected output clock before
+// subtracting the edit origin. The two endpoints round independently.
+struct BranchTimeline {
+    const ooa::dts::HdFilePresentation &timing;
+    std::span<const ooa::dts::HdBranchPoint> points;
+    unsigned rate;
+    Window cut;
+
+    uint64_t locate(const std::string &token, uint64_t line, json::object &row,
+                    const char *name, const char *frame) const {
+        if (token == "start" || token == "end") {
+            row[name] = token;
+            row[frame] = nullptr;
+            return token == "end" ? cut.end - cut.begin : 0;
+        }
+        unsigned entry{};
+        const auto stop = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), stop, entry);
+        if (parsed.ec != std::errc{} || parsed.ptr != stop)
+            throw std::invalid_argument(branch_line(line) + ": expected start, end or a BRANCHPT entry");
+        if (entry >= points.size())
+            throw std::out_of_range(branch_line(line) + ": no BRANCHPT entry " + std::to_string(entry));
+        const auto &point = points[entry];
+        row[name] = entry;
+        row[frame] = point.frame;
+        const auto at = hd_file_boundary(timing, uint64_t{point.frame} * timing.samples_per_unit, rate);
+        return std::clamp(at, cut.begin, cut.end) - cut.begin;
+    }
+};
+
 // The index follows continuous decoder time. Ranges, including repeated
 // requests, address the concatenated edits in the sequential WAVE export.
 struct Edit {
@@ -71,16 +103,21 @@ struct Edit {
 };
 
 template<class Index>
-void export_ranges(const Index &index, std::ifstream &source, std::ifstream &schedule, PacketSeekSource *packets,
+void export_ranges(const Index &index, std::ifstream &source, std::istream &schedule, PacketSeekSource *packets,
                    std::vector<Window> &windows, const DtsTrack *track, const DtsHdInput *hd,
                    const DtsOptions &options, const std::string &target, const std::string &filters,
                    const std::filesystem::path &wave, std::ostream &report,
                    std::optional<unsigned> mix_lookahead = {}, const ooa::mp4::PcmTimeline *movie = nullptr) {
     source.clear();
+    std::optional<BranchTimeline> branch;
     if (options.hd_file) {
-        auto cut = hd_file_window(options.file_presentation(), index.sample_rate());
+        const auto &timing = options.file_presentation();
+        auto cut = hd_file_window(timing, index.sample_rate());
         const auto start = options.xll_start.samples;
-        windows.push_back({std::max(cut.begin, start) - start, cut.end - start});
+        cut.begin = std::max(cut.begin, start);
+        if (!options.branch_path.empty())
+            branch.emplace(BranchTimeline{timing, options.branch_points, index.sample_rate(), cut});
+        windows.push_back({cut.begin - start, cut.end - start});
     } else if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
     std::vector<Edit> edits;
     uint64_t length = 0;
@@ -131,14 +168,37 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
             throw std::runtime_error("short DTS seek read at byte " + std::to_string(offset));
     };
 
-    uint64_t requests = 0;
+    uint64_t requests = 0, line_number = 0, previous_end = 0, jumps = 0;
     for (std::string line; std::getline(schedule, line);) {
+        ++line_number;
+        if (branch) {
+            if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        }
         std::istringstream row(line);
-        std::string start, count, extra;
-        if (!(row >> start)) continue;
-        if (!(row >> count) || row >> extra) throw std::invalid_argument("expected start and count in --ranges");
-        const auto begin = number(start), frames = number(count);
-        if (!frames || begin >= length || frames > length - begin) throw std::out_of_range("range_out_of_bounds");
+        std::string a, b, extra;
+        if (!(row >> a)) continue;
+        if (!(row >> b) || row >> extra) {
+            if (branch) throw std::invalid_argument(branch_line(line_number) + ": expected FROM TO");
+            throw std::invalid_argument("expected start and count in --ranges");
+        }
+        json::object result{{"type", "range"}};
+        uint64_t begin, frames;
+        if (branch) {
+            begin = branch->locate(a, line_number, result, "from", "from_frame");
+            const auto end = branch->locate(b, line_number, result, "to", "to_frame");
+            if (end <= begin)
+                throw std::out_of_range(branch_line(line_number) + ": branch segment is empty or reversed");
+            frames = end - begin;
+            const bool jump = requests && previous_end != begin;
+            result["segment"] = requests;
+            result["jump"] = jump;
+            jumps += jump;
+            previous_end = end;
+        } else {
+            begin = number(a);
+            frames = number(b);
+            if (!frames || begin >= length || frames > length - begin) throw std::out_of_range("range_out_of_bounds");
+        }
         auto edit = std::prev(std::ranges::upper_bound(edits, begin, {}, &Edit::output));
         std::optional<uint64_t> first;
         uint64_t silence = 0;
@@ -162,19 +222,25 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
             if constexpr (requires { cost.decoder_preroll_frames; })
                 total.decoder_preroll_frames += cost.decoder_preroll_frames;
         }
-        json::object result{{"type", "range"}, {"start", begin}, {"count", frames}, {"output_sample", destination},
-                         {"checkpoint_frame", first ? json::value(index.checkpoint_frame(*first)) : json::value(nullptr)},
-                         {"preroll_frames", total.preroll_frames},
-                         {"bytes_read", total.bytes_read}};
+        result["start"] = begin;
+        result["count"] = frames;
+        result["output_sample"] = destination;
+        result["checkpoint_frame"] = first ? json::value(index.checkpoint_frame(*first)) : json::value(nullptr);
+        result["preroll_frames"] = total.preroll_frames;
+        result["bytes_read"] = total.bytes_read;
         if (movie) result["silence_samples"] = silence;
+        if (branch) result["source_sample"] = *first;
         if constexpr (requires { total.decoder_preroll_frames; })
             result["decoder_preroll_frames"] = total.decoder_preroll_frames;
         emit(report, std::move(result));
     }
-    if (schedule.bad() || !requests) throw std::invalid_argument("empty or unreadable range file");
+    if (schedule.bad() || !requests)
+        throw std::invalid_argument(branch ? "empty or unreadable branch path" : "empty or unreadable range file");
     output.close();
-    emit(report, {{"type", "end"}, {"ranges", requests}, {"checkpoints", index.checkpoints()},
-                  {"exported_samples", output.samples()}});
+    json::object end{{"type", "end"}, {"ranges", requests}, {"checkpoints", index.checkpoints()},
+                     {"exported_samples", output.samples()}};
+    if (branch) end["branch_jumps"] = jumps;
+    emit(report, std::move(end));
 }
 } // namespace
 
@@ -182,9 +248,9 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                        const DtsTrack *track, uint32_t movie_clock, const DtsOptions &options,
                        const std::string &target, const std::string &filters,
                        const std::filesystem::path &wave, std::ostream &report) {
-    std::ifstream schedule(options.ranges_file);
+    std::ifstream schedule(options.branch_path.empty() ? options.ranges_file : options.branch_path);
     std::ifstream source(input, std::ios::binary);
-    if (!source || !schedule) throw std::runtime_error("cannot open DTS input or range file");
+    if (!source || !schedule) throw std::runtime_error("cannot open DTS input, range file or branch path");
     auto config = sized<ooa_render_config>();
     config.profile = OOA_SCENE_PROFILE;
     config.layout = targets.at(target).first;

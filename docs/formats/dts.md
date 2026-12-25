@@ -88,9 +88,27 @@ ooa markers collection.dtshd --presentation-name Commentary
 
 - OOA 将帧号视为 `STRMDATA` 中从 0 计的 AU 序号，包含表 E.11 注释中的前导帧。表 E.20 将表项数的长度标为 4 字节，类型标为 `uint3B`，OOA 按 4 字节读取。表项宽度支持 1–8 字节，接受乱序表。外部制作的分支表仍待核对。
 - `markers` 读取目录后用首个 AU 核对节目数及可用的时钟信息。分支点以节目头声明的 `Num_Frames_Total` 为上界，逐 AU 校验可用 `ooa streams inspect dts`。重复的 `BRANCHPT`、表项超出块边界、帧号越界、重复或越界的 `AUPRINFO` 索引以及非 ASCII 文本均报告文件字节位置。
-- OOA 读取节目描述至首个 NUL 或块末尾，每个节目的文本上限为 64 KiB。`markers` 最多索引 2²⁴ 个表项。解码和封装逐项校验分支表，内存占用与表项数无关。
+- OOA 读取节目描述至首个 NUL 或块末尾，每个节目的文本上限为 64 KiB。`markers` 和 `--branch-path` 最多索引 2²⁴ 个表项。常规解码和封装逐项校验分支表，内存占用与表项数无关。
 
 [标记测试](../../tests/dts_hd_markers.py)用自写 48 kHz Core 和 96 kHz MA 双节目 ExSS 对照节目目录、前后裁剪、同名查询及重复分支点，另验空表、截断表、目录与首个 AU 冲突、资源上限和封装输出一致性。
+
+### 分支播放
+
+附录 E 只给出分支点的帧号，不规定哪些分支点相连，也不规定播放顺序。OOA 由宿主给出路径：`--branch-path` 文件的每行是一段 `FROM TO`，取 `ooa markers` 中的 `entry` 序号，或 `start`、`end` 表示所选节目的首尾。`#` 之后为注释，空行忽略。
+
+```sh
+# 两条路径共用开头，分开后在表项 2 汇合
+printf 'start 0\n0 1\n2 end\n' > path-a.txt
+printf 'start 0\n1 2\n2 end\n' > path-b.txt
+ooa render collection.dtshd --dts-native-core --target 5.1 --branch-path path-a.txt -o a.wav
+```
+
+- 各段按行依次导出，输出等于对整段渲染结果按段截取后的显式拼接。分支点按 `ceil(frame × Samples_Per_Frame_At_Max_Fs × sample_rate / container_sample_rate)` 换算到输出时钟，再减去裁剪起点。起点取换算后的编码延迟与 XLL 预卷终点中的较晚者。落在前导或末尾裁剪中的分支点分别按节目首尾处理。
+- 每段从不晚于其起点的检查点解码并预卷，JSONL 中每段一行 `range`。`segment`、`from`、`to`、`from_frame`、`to_frame` 记录该段。`jump` 表示起点不同于上一段终点，重复表项指向相同位置时视为连续。末行 `end` 的 `branch_jumps` 是跳转次数。
+- `start` 从裁剪后的首个样本计数。`source_sample` 和 `checkpoint_frame` 从首个进入跳转索引的 AU 计数，二者之差为 `preroll_frames`。有 XLL 预卷时，`source_sample + xll_preroll_samples` 对应文件起点以来的输出样本位置。`--interval` 和 `--max-checkpoints` 与 `--ranges` 相同。
+- 路径逐行读取，空段、倒序段、越界表项和格式错误会报告首个出错行。空路径也会报错。仅在所有分段成功后写入最终 WAV 和 JSONL。缺少 `BRANCHPT` 时可用 `start` 和 `end`。`--branch-path` 与 `--ranges` 互斥，仅用于 `.dtshd` 文件。
+
+每段都从检查点重建解码历史，所以跳转后的第一帧与整段解码在同一位置的样本相同。附录 E 没有规定跨分支点的解码器历史与淡变，实际播放器若沿用上一段的历史，跳转后的前几帧可能不同。[分支测试](../../tests/dts_hd_branch.py)用两条共用开头、分开后汇合的路径，在 48 kHz Core 和 96 kHz MA（含 48 kHz 兼容 Core）上逐声道对照显式拼接，并核对仅有起点检查点时的预卷长度和每次跳转后的首帧。另用共用分支表的三个节目核对 XLL 预卷、重复表项与回跳。
 
 [文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。[节目选择](../../tests/dts_hd_programmes.py)与[时钟边界](../../tests/dts_hd_programme_edges.py)另验资产换序、共用音源的独立裁剪、混音和兼容 Core。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
 

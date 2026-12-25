@@ -58,12 +58,17 @@ struct DtsOptions {
     uint32_t bed_order{}; // UHD type 0 waveform order, zero for strict decoding.
     uint32_t scale{}; // UHD presentation scale mapping, zero for strict decoding.
     std::string ranges_file;
+    std::string branch_path; // .dtshd: segments between BRANCHPT entries instead of --ranges.
+    std::vector<ooa::dts::HdBranchPoint> branch_points;
     uint64_t interval{24000};
     size_t max_checkpoints{128};
 
     const ooa::dts::HdFilePresentation &file_presentation() const {
         return hd_file->presentations[exss_presentation.value_or(0)];
     }
+
+    // --ranges or --branch-path: export slices through the seek index.
+    bool exports_slices() const { return !ranges_file.empty() || !branch_path.empty(); }
 
     bool playback_enabled() const { return playback.target_known || playback.drc != OOA_DTS_DRC_OFF; }
 
@@ -79,6 +84,9 @@ struct DtsOptions {
     }
 };
 
+// First output sample at or after a presentation-clock instant (the encoder
+// delay included) when decoding at rate.
+int64_t hd_file_boundary(const ooa::dts::HdFilePresentation &file, uint64_t sample, unsigned rate);
 Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate);
 void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus);
 ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options, const DtsTrack *track = nullptr);
