@@ -801,8 +801,9 @@ class Library:
     def ac4_direct_object_substreams(self) -> str:
         """Return "unavailable" without AC-4 direct objects, "single" for
         direct-object builds before ABI 1.103, or "multiple" for libraries
-        advertising several substreams per group in declaration order.
-        A coded LFE separately requires ac4_direct_lfe."""
+        advertising several substreams per group. Full-band signals follow
+        declaration order.
+        With ac4_direct_lfe, "multiple" allows one LFE in any substream."""
         if not self.feature_support("ac4_direct_objects"):
             return "unavailable"
         return "multiple" if self.feature_support("ac4_direct_substreams") else "single"
@@ -1046,8 +1047,9 @@ class Library:
         accepts grouped channel beds and can also use hfr=True. With ac4_embedded
         (ABI 1.89), version-1 presentations can also occur in bitstream version 1. For a multi-presentation TOC,
         supply a zero-based presentation_index or a unique presentation_id (ABI 1.85).
-        direct_lfe=True (ABI 1.102) accepts a direct object group whose first
-        substream codes an LFE, delivered first as in A-JOC LFE output."""
+        direct_lfe=True (ABI 1.102) accepts an LFE in the first direct object
+        substream. With ac4_direct_substreams (ABI 1.103), any one substream
+        may carry it. The LFE is always delivered as signal 0."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
                          seven_channels=seven_channels, grouped_channels=grouped_channels,

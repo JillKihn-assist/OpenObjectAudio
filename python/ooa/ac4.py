@@ -350,8 +350,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     signals in matrix input order (ABI 1.73).
     With direct_objects=True, add direct_qmf=True for the same QMF clock
     as A-JOC, with or without separate OAMD (ABI 1.75).
-    Add direct_lfe=True (ABI 1.102) to accept an LFE coded in the first
-    direct substream. Such blocks report lfe_first with the LFE as signal 0.
+    Add direct_lfe=True (ABI 1.102) to accept an LFE in the first direct
+    substream. With ac4_direct_substreams (ABI 1.103), any one substream
+    may carry it. Such blocks report lfe_first with the LFE as signal 0.
     Without it these streams are refused as unsupported.
     With ac4_oamd_precision (ABI 1.79), fine positions are applied
     automatically to bound OAMD coordinates, in the same room units.

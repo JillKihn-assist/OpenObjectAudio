@@ -272,8 +272,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_DIRECT_LFE,
        /* ABI 1.103. Query with zero flags. supported=1: OOA_AC4_DIRECT_OBJECTS
           also accepts a group of several direct object substreams
-          (n_lf_substreams > 1), signals in declaration order. supported=0:
-          the build has no direct objects, like OOA_CAP_AC4_DIRECT_OBJECTS.
+          (n_lf_substreams > 1), full-band signals in declaration order.
+          supported=0: no direct objects, like OOA_CAP_AC4_DIRECT_OBJECTS.
           OOA_UNSUPPORTED (before 1.103): rely on one substream per group.
           No new flag; an LFE still needs OOA_CAP_AC4_DIRECT_LFE. */
        OOA_CAP_AC4_DIRECT_SUBSTREAMS };
@@ -1823,10 +1823,14 @@ enum {
     OOA_AC4_BIND_ANCHORS = 1048576u,
     /* ABI 1.102. Query OOA_CAP_AC4_DIRECT_LFE with zero flags. Requires
        DIRECT_OBJECTS and combines with its options, HFR and the selectors.
-       Accept an LFE coded in the first direct object substream of the group
-       (TS 103 190-2 table 60). Such blocks use OOA_AC4_OBJECT_SIGNALS_LFE_FIRST
-       with the LFE as signal 0. Groups without an LFE keep OBJECT_SIGNALS.
-       Without this flag a direct LFE returns OOA_UNSUPPORTED. */
+       ABI 1.102 covers an LFE in the first direct object substream.
+       With OOA_CAP_AC4_DIRECT_SUBSTREAMS (ABI 1.103), the group's one
+       LFE can occur in any substream (TS 103 190-2 table 60). Both use
+       OOA_AC4_OBJECT_SIGNALS_LFE_FIRST with the LFE as signal 0 and
+       the full-band objects in coded order.
+       Several LFEs in one group return OOA_UNSUPPORTED. Groups without an
+       LFE keep OBJECT_SIGNALS. Without this flag a direct LFE returns
+       OOA_UNSUPPORTED. */
     OOA_AC4_DIRECT_LFE = 2097152u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX

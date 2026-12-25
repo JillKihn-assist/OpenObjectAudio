@@ -75,7 +75,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.90 | `OOA_CAP_AC4_OAMD_WIDTH` | 在发散与分区上追加 `OOA_AC4_BIND_WIDTH` | [统一或分轴宽度](formats/ac4-oamd.md#对象宽度)和扬声器增益 |
 | 1.91 | `OOA_CAP_AC4_OAMD_ANCHORS` | 在宽度选项上追加 `OOA_AC4_BIND_ANCHORS` | [屏幕与距离系数](formats/ac4-oamd.md#屏幕锚定与距离)和播放屏幕上的增益 |
 | 1.102 | `OOA_CAP_AC4_DIRECT_LFE` | 在直接对象选项上追加 `OOA_AC4_DIRECT_LFE` | 首条直接对象子流的[独立 LFE](formats/ac4.md#直接对象的独立-lfe)，第 0 路为 LFE |
-| 1.103 | `OOA_CAP_AC4_DIRECT_SUBSTREAMS` | 无新标志，沿用 `OOA_AC4_DIRECT_OBJECTS` 及其选项 | 报告一组可含[多条直接对象子流](formats/ac4.md#多子流直接对象)，信号按声明次序排列 |
+| 1.103 | `OOA_CAP_AC4_DIRECT_SUBSTREAMS` | 无新标志，沿用 `OOA_AC4_DIRECT_OBJECTS` 及其选项 | 一组可含[多条直接对象子流](formats/ac4.md#多子流直接对象)，全频信号按声明次序排列。与能力 65 合用时，任一条子流可带单个 LFE |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD`、`OOA_AC4_DIRECT_QMF` 或 `OOA_AC4_DIRECT_LFE` 返回 `OOA_INVALID_ARGUMENT`。
 
@@ -85,9 +85,11 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | --- | --- | --- |
 | `OOA_CAP_AC4_DIRECT_OBJECTS` 为 `supported=0`，或 ABI 低于 1.64 | 未构建 | 不创建直接对象读取器 |
 | `OOA_CAP_AC4_DIRECT_OBJECTS` 为 1，能力 66 返回 `OOA_UNSUPPORTED` 或库的 ABI 低于 1.103 | 单子流 | 每组一条直接对象子流 |
-| 两项均为 `supported=1` | 同组多子流 | 每组一条或多条子流，第 k 条子流的对象接在前面各子流之后 |
+| 两项均为 `supported=1` | 同组多子流 | 每组一条或多条子流，全频对象按子流声明次序连续编号 |
 
-能力 66 只接受零标志查询，携带任何 `required_flags` 均返回 `OOA_UNSUPPORTED`。ABI 1.64 至 1.102 中启用 ASF 的库归入单子流档。其中部分版本实际能解码多子流组，另一部分在 `ac4_push` 返回 `OOA_UNSUPPORTED`（`unsupported AC-4 group (requires one local audio substream)`），宿主无法从 ABI 号区分。子流档位不涉及 LFE。任何档位下，未追加 `OOA_AC4_DIRECT_LFE` 的读取器遇到带 LFE 的组都返回 `OOA_UNSUPPORTED`。追加该标志须先确认能力 65，旧库在创建时拒绝它。首条以外子流的 LFE 在追加后仍被拒绝。
+能力 66 只接受零标志查询，携带任何 `required_flags` 均返回 `OOA_UNSUPPORTED`。ABI 1.64 至 1.102 中支持直接对象的库归入单子流档。其中部分版本实际能解码多子流组，另一部分在 `ac4_push` 返回 `OOA_UNSUPPORTED`（`unsupported AC-4 group (requires one local audio substream)`），宿主无法从 ABI 号区分。
+
+LFE 需单独查询能力 65，并在创建时追加 `OOA_AC4_DIRECT_LFE`。ABI 1.102 只保证首条子流的 LFE。ABI 1.103 起，能力 65、66 同为 `supported=1` 时，组内任一条子流可承载唯一的 LFE。解码器将它移到第 0 路，全频信号从第 1 路起按声明次序排列。组内多个 LFE 或未追加标志时遇到 LFE，读取器返回 `OOA_UNSUPPORTED`。
 
 1. 清零 `ooa_ac4_config`，设定 `struct_size`、`epoch`、`input_mode` 和上表中的 `required_flags`。用 `ac4_create` 创建读取器。选择 `OOA_BYTE_STREAM` 时输入任意大小的 AC40/AC41 分块，选择 `OOA_ACCESS_UNIT` 时每次提交一个完整的 MP4 音频样本，从 TOC 首字节开始。
 2. 为 `ooa_ac4_block` 设置 `struct_size`，启用锚定时须覆盖 `object_anchors`，启用宽度时须覆盖 `object_widths`，指定呈现时须覆盖 `presentation_id_present`，启用 HFR 时须覆盖 `audio_frame_rate_index`，启用发散时至少覆盖 `object_divergence`，启用分区时至少覆盖 `object_zones`，其余绑定至少覆盖 `object_updates`。直接信号、静态 A-JOC 下混和七主声道模式至少覆盖 `channel_mode`，其余选项至少覆盖 `pcm`。每次 `ac4_push` 最多接收一个访问单元，按 `consumed` 前移。即使返回 `OOA_NEED_INPUT`，也要保留当前分块中尚未提交的后缀。只有 `OOA_OK` 交付 PCM。

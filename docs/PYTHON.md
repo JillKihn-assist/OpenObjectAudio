@@ -133,7 +133,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `ajoc="adaptive"` | 1.72 | `ac4_ajoc_adaptive` | 1–16 路全频自适应下混、可选独立 LFE、干湿声重构与内嵌 OAMD |
 | `ajoc="adaptive_core"` | 1.73 | `ac4_ajoc_adaptive_core` | 下混对象与第一段 OAMD。全频输入超过三路时需设 `qin_order=True` |
 
-`library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 低于 1.64 或关闭 ASF 时返回 `"unavailable"`。支持直接对象的旧库（ABI 1.64–1.102）返回 `"single"`。其中部分版本可解码多子流组，宿主只能依赖单子流。该结果不涉及 LFE，独立 LFE 仍需 `ac4_direct_lfe` 与 `direct_lfe=True`。
+`library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 低于 1.64 或关闭 ASF 时返回 `"unavailable"`。支持直接对象的旧库（ABI 1.64–1.102）返回 `"single"`。其中部分版本可解码多子流组，宿主只能依赖单子流。独立 LFE 需另查 `ac4_direct_lfe` 并启用 `direct_lfe=True`。ABI 1.102 只保证首条子流的 LFE。1.103 起，返回 `"multiple"` 且 `ac4_direct_lfe` 为真时，任一条子流可承载组内唯一的 LFE，输出时统一置于第 0 路。
 
 单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与 `multichannel=True`、`seven_channels=True`、`grouped_channels=True` 互斥，`bind_oamd=True`、`direct_qmf=True` 和 `direct_lfe=True` 都要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，声道和直接对象选项均须为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
 
@@ -168,7 +168,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地动态对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频对象，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。首条子流的独立 LFE 需要 `direct_lfe=True`，此时 `lfe_first` 为真，第 0 路是 LFE，未选择时返回 `unsupported`。
+直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地动态对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频对象，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。任一条子流的独立 LFE 需要 `direct_lfe=True`，此时 `lfe_first` 为真，第 0 路是 LFE，未选择时返回 `unsupported`。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 

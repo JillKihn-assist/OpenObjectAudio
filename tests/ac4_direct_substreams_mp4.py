@@ -225,11 +225,11 @@ class FragmentedLanes(Base):
                     self.assertTrue(pcm[k::2] == self.decode(b''.join(flat(alone)))[1])
 
     def test_out_of_scope_stays_explicit(self):
-        # An LFE in the second substream stays refused when fragmented.
+        # Two LFE signals stay refused when fragmented, before assembly.
         lanes = [(d.mono('a', 3), 1, True), (d.mono('b', 3), 1, True)]
         group = transmissions(0, lanes, 8, 2, independent=True, oamd=d.oamd_data(d.positions(0, 2)),
-                              oamd_independent=True, lfe=(1,))
-        self.assertIn('LFE outside the first object substream', self.decode(b''.join(group), reject=True))
+                              oamd_independent=True, lfe=(0, 1))
+        self.assertIn('several LFE signals', self.decode(b''.join(group), reject=True))
 
 
 class ContainerLanes(Base):
